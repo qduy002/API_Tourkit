@@ -1,4 +1,6 @@
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.DependencyInjection.Extensions;
+using Tourkit.Api.Common;
 using Tourkit.Api.Data;
 
 namespace Tourkit.Api.Extensions;
@@ -31,5 +33,43 @@ public static class ServiceCollectionExtensions
         services.AddSingleton<ISqlConnectionFactory>(new SqlConnectionFactory(connectionString));
 
         return services;
+    }
+
+    /// <summary>
+    /// Đăng ký một phương án truy vấn: <typeparamref name="TImpl"/> là keyed service của <typeparamref name="TRepo"/> với key
+    /// <paramref name="key"/> (giá trị client truyền qua ?impl=), đồng thời ghi key vào <see cref="ImplCatalog{TRepo}"/>.
+    /// </summary>
+    public static IServiceCollection AddKeyedRepository<TRepo, TImpl>(this IServiceCollection services, string key, bool isDefault = false)
+        where TRepo : class
+        where TImpl : class, TRepo
+    {
+        services.AddKeyedScoped<TRepo, TImpl>(key);
+        GetOrAddCatalog<TRepo>(services).Add(key, isDefault);
+        return services;
+    }
+
+    /// <summary>
+    /// Đăng ký hạ tầng chọn phương án (RepositoryResolver) và — từ bài 1 trở đi — repository của từng bài học.
+    /// Dùng chung cho API và project benchmark.
+    /// </summary>
+    public static IServiceCollection AddTourkitRepositories(this IServiceCollection services)
+    {
+        services.AddHttpContextAccessor();
+        services.TryAddScoped(typeof(RepositoryResolver<>));
+
+        return services;
+    }
+
+    private static ImplCatalog<TRepo> GetOrAddCatalog<TRepo>(IServiceCollection services)
+    {
+        var existing = services.FirstOrDefault(d => d.ServiceType == typeof(ImplCatalog<TRepo>))?.ImplementationInstance;
+        if (existing is ImplCatalog<TRepo> catalog)
+        {
+            return catalog;
+        }
+
+        catalog = new ImplCatalog<TRepo>();
+        services.AddSingleton(catalog);
+        return catalog;
     }
 }

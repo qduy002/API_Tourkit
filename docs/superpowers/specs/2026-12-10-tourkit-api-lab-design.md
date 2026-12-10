@@ -47,19 +47,27 @@ Phương pháp học được chọn: **so sánh EF Core và Dapper trên cùng 
 **Đặc điểm DB ảnh hưởng tới thiết kế** (đã khảo sát):
 - 127 bảng, 205 stored procedure, 106 trigger, nhưng **chỉ có 18 khóa ngoại**. Quan hệ giữa các bảng lõi (`Orders.Customer_Id`, `tour_customers.tour_id`, …) không có FK.
   - Khi scaffold, EF sẽ không sinh navigation property. Phải khai báo quan hệ bằng tay trong Fluent API.
-- **Có dữ liệu mồ côi:** 1.959 `Orders` trỏ tới customer không tồn tại, 1.178 `tour_customers` trỏ tới tour không tồn tại.
+- **Hai loại tour, hai bảng (polymorphic association).** Người dùng xác nhận nghiệp vụ, và các stored procedure thật cũng nối theo đúng luật này.
+  - `tours`: tour đoàn và các loại khác, `tour_type` ≠ 2, gồm 3.252 dòng.
+  - `tour_samples`: **tour FIT** (tour lẻ), mã dạng `TOURFIT__…`, `tour_type = 2`, gồm 1.959 dòng.
+  - Ba cột `tour_customers.tour_id`, `Orders.Tour_Id`, `tour_itineraries.tour_id` trỏ tới **một trong hai bảng**, tùy cột loại đi kèm (`booking_type`/`Booking_type`/`tourType`): loại 2 → `tour_samples`, loại khác → `tours`.
+    - Stored procedure thật nối theo kiểu `ON tc.tour_id = t.id AND tc.booking_type = t.tour_type`.
+  - `tour_sellers` (không có cột loại) chỉ gắn với `tour_samples`.
+  - **Id của hai bảng trùng dải nhau** (`tours` 1–19147, `tour_samples` 1–6961). Nối mà thiếu điều kiện loại vẫn ra kết quả nhưng là **sai tour**: 242 booking FIT khớp nhầm vào một tour đoàn.
+  - EF không biểu diễn được loại quan hệ này bằng navigation. Mọi chỗ lấy tour phải viết phép nối có điều kiện loại, ở cả EF lẫn Dapper.
+- **Có dữ liệu mồ côi:** 1.959 `Orders` trỏ tới customer không tồn tại; 625 `tour_customers` không khớp với tour nào khi nối đúng theo loại.
   - Mọi query nối bảng phải chọn rõ INNER hay LEFT JOIN, và EF/Dapper phải chọn giống nhau.
 - **Hầu hết các bảng có trigger.** EF Core 7+ dùng `OUTPUT` khi ghi, và cách này lỗi trên bảng có trigger.
   - Mọi entity được ghi phải khai báo `ToTable(t => t.HasTrigger("..."))`.
-- **Bảng lớn, phù hợp để thấy chậm:**
-  - `ActivityLogsNewVersion`: 327 nghìn dòng, 543 MB, có nhiều cột `nvarchar(max)`/`text`, chỉ có PK.
-  - `NotificationOfEachUser`: 183 nghìn dòng.
-  - `tour_sellers`: 122 nghìn dòng.
-  - `customers`: 108 nghìn dòng, 45 cột.
+- **Bảng lớn, phù hợp để thấy chậm.** Số dòng dưới đây đếm bằng `COUNT(*)`. Bản khảo sát đầu bị nhân ba số dòng ở các bảng có cột LOB, nay đã sửa.
+  - `ActivityLogsNewVersion`: 108.998 dòng, 543 MB, có nhiều cột `nvarchar(max)`/`text`, chỉ có PK.
+  - `tour_sellers`: 121.798 dòng.
+  - `NotificationOfEachUser`: 60.945 dòng.
+  - `customers`: 36.180 dòng, 45 cột.
 - **Index hiện có kém hiệu quả:**
-  - `customers_index` có 13 cột khóa, đứng đầu là `phone_number`.
+  - `customers_index` có 14 cột khóa, đứng đầu là `phone_number`.
   - `tours.toursearch` đứng đầu là `tour_code`.
-  - `Orders_index` có 8 cột khóa.
+  - `Orders_index` có 7 cột khóa.
   - `tour_customers` không có index nào bắt đầu bằng `customer_id`.
 - **Anti-pattern:**
   - ID lưu thành chuỗi phân tách bằng dấu phẩy: `IdsNguoiTheoDoi`, `ManagerIds`.
@@ -126,7 +134,8 @@ API_Tourkit/
 |---|---|---|---|
 | 1 | `GET /api/customers?search=&customerTypeId=&page=1&pageSize=20` | 200 + `PagedResponse` | 400 |
 | 2 | `GET /api/customers/{id}` | 200 + chi tiết kèm bookings, orders | 404 |
-| 3 | `GET /api/tours?departureFrom=&departureTo=&status=&tourType=&page=&pageSize=` | 200 | 400 |
+| 3 | `GET /api/tours?departureFrom=&departureTo=&status=&tourType=&page=&pageSize=` (tour đoàn và loại khác) | 200 | 400 |
+| 3 | `GET /api/tour-samples?departureFrom=&departureTo=&status=&page=&pageSize=` (tour FIT) | 200 | 400 |
 | 4 | `GET /api/activity-logs?subjectType=&subjectId=&page=` (offset) hoặc `&afterId=` (keyset) | 200 | 400 |
 | 5 | `GET /api/users/{userId}/notifications?isRead=&page=` | 200 | 404 |
 | 5 | `PATCH /api/users/{userId}/notifications` body `{ "isRead": true }` (đánh dấu tất cả đã đọc) | 204 | 404 |
@@ -169,7 +178,7 @@ API_Tourkit/
 - **Phân trang:**
   - `PagedResult<T>` cho offset paging (`page`, `pageSize`, `total`).
   - Cursor result cho keyset paging (`afterId`, `pageSize`).
-- **Bảng lõi cần scaffold:** `tours`, `tour_customers`, `tour_sellers`, `customers`, `customer_type`, `customer_source`, `Orders`, `Order_Chi`, `providers`, `users`, `ActivityLogsNewVersion`, `NotificationOfEachUser`, `N_ReceiptVoucher`, `N_PaymentVoucher`.
+- **Bảng lõi cần scaffold:** `tours`, `tour_samples`, `tour_customers`, `tour_sellers`, `customers`, `customer_type`, `customer_source`, `Orders`, `Order_Chi`, `providers`, `users`, `ActivityLogsNewVersion`, `NotificationOfEachUser`, `N_ReceiptVoucher`, `N_PaymentVoucher`.
   - Builder được thêm bảng nếu bài học cần.
 - **An toàn khi sửa DB:**
   - Trước bài học đầu tiên, chạy `BACKUP DATABASE` ra một file `.bak` để có thể khôi phục toàn bộ. _(Quyết định của Claude. DB là bản sao dùng một lần, nhưng bản backup giúp lặp lại phép đo từ trạng thái gốc.)_
@@ -183,12 +192,12 @@ Route chính xác của từng bài xem ở mục 5.1b. Cột "Endpoint" dưới
 | # | Bài học | Endpoint (gợi ý) | Kiến thức chính |
 |---|---|---|---|
 | 1 | Danh sách khách hàng, phân trang, lọc | `GET /api/customers?search=&typeId=&page=` | Projection và lấy cả entity; `AsNoTracking`; chi phí `COUNT(*)`; `LIKE 'x%'` và `'%x%'`. Vì sao `customers_index` 13 cột vô dụng; thiết kế index đúng. |
-| 2 | Chi tiết khách hàng kèm booking & đơn hàng | `GET /api/customers/{id}` | N+1 (cố tình viết sai rồi sửa); `Include` và `AsSplitQuery`; Dapper multi-mapping / `QueryMultiple`; LEFT JOIN do dữ liệu mồ côi. |
-| 3 | Tìm tour theo khoảng ngày / trạng thái / loại | `GET /api/tours?from=&to=&status=` | Sargability (hàm bọc cột ngày, `CONVERT`); parameter sniffing; đọc execution plan; covering index; `INCLUDE` thay vì đưa thêm cột khóa. |
+| 2 | Chi tiết khách hàng kèm booking & đơn hàng | `GET /api/customers/{id}` | N+1 (cố tình viết sai rồi sửa); `Include` và `AsSplitQuery`; Dapper multi-mapping / `QueryMultiple`; LEFT JOIN do dữ liệu mồ côi; **polymorphic association**: lấy tour từ `tours` hay `tour_samples` theo `booking_type`, và cái bẫy "khớp nhầm id" khi quên điều kiện loại. |
+| 3 | Tìm tour theo khoảng ngày / trạng thái / loại | `GET /api/tours`, `GET /api/tour-samples` | Sargability (hàm bọc cột ngày, `CONVERT`); parameter sniffing; đọc execution plan; covering index; `INCLUDE` thay vì đưa thêm cột khóa. |
 | 4 | Xem log hoạt động 327 nghìn dòng | `GET /api/activity-logs?subjectType=&subjectId=` | Offset và keyset paging (trang thứ 1.000); tránh lấy `nvarchar(max)` khi liệt kê; index `(subject_type, subject_id, created_at)`. |
 | 5 | Thông báo của người dùng | `GET /api/users/{userId}/notifications`, `PATCH /api/users/{userId}/notifications` | Ví dụ một index **tốt** sẵn có; cập nhật hàng loạt: vòng lặp `SaveChanges`, `ExecuteUpdate`, Dapper; trigger và `HasTrigger`. |
 | 6 | Báo cáo doanh thu theo tháng / theo sale | `GET /api/reports/revenue?year=` | `GroupBy` trong LINQ được dịch thế nào; khi nào chuyển sang SQL thô (`FromSql` / Dapper); gọi một stored procedure sẵn có bằng cả hai cách. |
-| 7 | Tour mà user X đang theo dõi | `GET /api/users/{id}/followed-tours` | Anti-pattern chuỗi ID phân tách bằng dấu phẩy: `LIKE`, `STRING_SPLIT`, và lý do nên chuẩn hóa. |
+| 7 | Tour mà user X đang theo dõi (chỉ bảng `tours`; `tour_samples` cũng có `IdsNguoiTheoDoi` nhưng nằm ngoài phạm vi bài) | `GET /api/users/{id}/followed-tours` | Anti-pattern chuỗi ID phân tách bằng dấu phẩy: `LIKE`, `STRING_SPLIT`, và lý do nên chuẩn hóa. |
 | 8 | Tạo booking (ghi) | `POST /api/bookings` | Transaction giữa `tour_customers` và `Orders` trong EF và Dapper; trigger; `HasTrigger`; khi nào phù hợp dùng EF tracking. |
 | 9 | (Tùy chọn) EF nâng cao | — | Compiled queries, `DbContext` pooling, so sánh lại benchmark. |
 
@@ -232,6 +241,8 @@ Route chính xác của từng bài xem ở mục 5.1b. Cột "Endpoint" dưới
 - Chỉ ghi `tour_customers` (một dòng, `is_main_contact = 1`) và `Orders` (một dòng) trong cùng một transaction.
 - Kiểm tra: tour tồn tại, customer tồn tại. Không kiểm tra sức chứa.
 - Giá do client gửi lên (`price_per_slot`, `quantity`). `Orders.Total_Thu_Money = price_per_slot * quantity`.
+- Request có `tourKind` (`group` | `fit`) để biết tìm tour ở `tours` hay `tour_samples`.
+  - `booking_type` (ở `tour_customers`) và `Booking_type` (ở `Orders`) lấy bằng `tour_type` của tour tìm được: luôn là 2 với tour FIT.
 - Trigger đã biết:
   - `trg_InsertNotificationAfterInsertTourCustomers` sinh thông báo khi thêm `tour_customers`.
   - `trg_tour_customers_Change` và `trg_Orders_Change` ghi audit.
@@ -242,7 +253,7 @@ Route chính xác của từng bài xem ở mục 5.1b. Cột "Endpoint" dưới
 - Định nghĩa doanh thu lấy theo stored procedure có sẵn `usp_ThongKeDoanhThu_v2`, vì đây là định nghĩa "thật" của hệ thống.
 - Bước đầu của bài 6 là đọc SP này và ghi lại định nghĩa: bảng nguồn, cột ngày quyết định tháng, cách gán cho sale.
 - Bản LINQ và bản Dapper phải tái hiện **đúng** định nghĩa đó, và test so khớp với kết quả SP.
-- Nếu SP quá phức tạp để tái hiện trong một bài, thu hẹp lại: bản SP chỉ được gọi để so sánh, còn LINQ/Dapper dùng định nghĩa đơn giản `SUM(Orders.Total_Thu_Money)` theo tháng của `Orders.INS_DTTM`, nhóm theo `tour_sellers.user_id`. Ghi rõ sự khác biệt này trong `notes.md`.
+- Nếu SP quá phức tạp để tái hiện trong một bài, thu hẹp lại: bản SP chỉ được gọi để so sánh, còn LINQ/Dapper dùng định nghĩa đơn giản `SUM(Orders.Total_Thu_Money)` theo tháng của `Orders.INS_DTTM`, nhóm sale theo `Orders.INS_UID` (người tạo đơn). Không dùng `tour_sellers`, vì bảng đó chỉ gắn với tour FIT. Ghi rõ sự khác biệt này trong `notes.md`.
 
 ## 6. Để lại cho builder
 - Tên chính xác của class, DTO, các trường trong DTO.

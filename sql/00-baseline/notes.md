@@ -74,4 +74,4 @@ CREATE NONCLUSTERED INDEX [IDX_TourSample_TourCustomer] ON dbo.[tour_customers]
 - **Cột `nvarchar(max)` bị INCLUDE** (`dataServices`, `title`, `TermsNote`, …) làm index phình to, và mỗi lần ghi lại tốn thêm chi phí cập nhật.
 - **Index trùng lặp.** Trên `tour_sellers`, `UK_TourSellers (tour_id, user_id)` và `tour_sellers_index (tour_id, user_id, INS_DTTM)` gần như trùng nhau.
 - **Index đúng chuẩn.** `IX_NotificationOfEachUser_UserId_IsRead_Date` khớp chính xác kiểu truy vấn "thông báo chưa đọc của user, mới nhất trước" (bài 5).
-- **Bảng lớn nhất chỉ có PK.** `ActivityLogsNewVersion` (327 nghìn dòng, 543 MB) không có index phụ nào (bài 4).
+- **Bảng lớn nhất chỉ có PK.** `ActivityLogsNewVersion` (108.998 dòng, 543 MB) không có index phụ nào (bài 4).

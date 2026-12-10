@@ -39,7 +39,7 @@
 ## Review Focus
 
 1. **Chuỗi ID phân tách bằng dấu phẩy khớp nhầm.** User `1` không được khớp với tour có `IdsNguoiTheoDoi = '10'` hay `'11,80'`. Test ở Task 11.
-2. **Booking trỏ tới tour đã mất (mồ côi) phải xuất hiện**, với `tourTitle = null`, ở mọi phương án. Không phương án nào được lặng lẽ bỏ dòng do INNER JOIN. Test ở Task 6 (customer 26 có 232 booking mồ côi).
+2. **Booking phải lấy tour từ đúng bảng, và booking mồ côi vẫn phải xuất hiện.** Booking FIT (`booking_type = 2`) lấy tên tour từ `tour_samples`, kể cả khi id của nó trùng với một tour trong `tours`. Booking mồ côi xuất hiện với `tourTitle = null` ở mọi phương án. Test ở Task 6. Customer 26 có 1.354 booking: 103 FIT, 143 mồ côi thật, 14 booking FIT có id trùng một tour đoàn.
 3. **Trang vượt quá cuối danh sách** trả 200 với `items` rỗng và `totalCount` đúng, không phải 404. Test ở Task 5.
 4. **Truyền cả `page` lẫn `afterId`** cho activity-logs trả 400 thay vì âm thầm chọn một. Test ở Task 8.
 5. **`departureFrom > departureTo`** trả 400 thay vì trả danh sách rỗng. Test ở Task 7.
@@ -114,20 +114,22 @@ sql/00-baseline/ … sql/09-ef-advanced/
 
 **Files:**
 - Create (scaffold): `src/Tourkit.Api/Data/TourkitDbContext.cs`, `Data/Entities/*.cs`
-- Create: `Data/TourkitDbContext.Partial.cs`, `Data/Entities/Partials/*.cs`, `Data/Configurations/*Configuration.cs`, `Data/SqlConnectionFactory.cs`
+- Create: `Data/TourkitDbContext.Partial.cs`, `Data/Entities/Partials/*.cs`, `Data/Configurations/*Configuration.cs`, `Data/SqlConnectionFactory.cs`, `Common/TourKinds.cs`
 - Create: `Extensions/ServiceCollectionExtensions.cs` (phần `AddTourkitData`), `Extensions/DapperLoggingExtensions.cs`
 - Create: `tests/Tourkit.Api.Tests/Infrastructure/TourkitApiFactory.cs`, `DbCollection.cs`, `tests/Tourkit.Api.Tests/DataSmokeTests.cs`
 
 **Interfaces:**
 - Produces:
   - `TourkitDbContext` với các DbSet, tên lấy theo scaffold, không dùng `--use-database-names`:
-    `Tours`, `TourCustomers`, `TourSellers`, `Customers`, `CustomerTypes`, `CustomerSources`, `Orders`, `OrderChis`, `Providers`, `Users`, `ActivityLogsNewVersions`, `NotificationOfEachUsers`, `NReceiptVouchers`, `NPaymentVouchers`.
+    `Tours`, `TourSamples`, `TourCustomers`, `TourSellers`, `Customers`, `CustomerTypes`, `CustomerSources`, `Orders`, `OrderChis`, `Providers`, `Users`, `ActivityLogsNewVersions`, `NotificationOfEachUsers`, `NReceiptVouchers`, `NPaymentVouchers`.
     Tên thực tế lấy theo kết quả scaffold, và các task sau dùng đúng tên đó.
   - Navigation tự thêm:
-    - `TourCustomer.Tour`, `TourCustomer.Customer`
+    - `TourCustomer.Customer`
+    - **Không** có navigation từ `TourCustomer`/`Order` sang `Tour` hay `TourSample`, vì `tour_id` trỏ tới một trong hai bảng tùy cột loại (spec §3). Chỗ nào cần tour thì viết phép nối có điều kiện loại.
+    - Hằng số `public static class TourKinds { public const byte FitBookingType = 2; }` đặt trong `Common/TourKinds.cs`. Luật: loại 2 → `tour_samples`, loại khác → `tours`.
     - `Customer.TourCustomers`, `Customer.Orders`
     - `Order.Customer`, `Order.Tour`
-    - `Tour.TourSellers`, `TourSeller.User`
+    - `TourSample.TourSellers` (`tour_sellers` chỉ gắn với tour FIT), `TourSeller.User`
   - `public interface ISqlConnectionFactory { SqlConnection Create(); }`, cài đặt là `SqlConnectionFactory(string connectionString)`.
   - `public static IServiceCollection AddTourkitData(this IServiceCollection s, string connectionString, bool logSql)`
   - `public static void LogDapperSql(this ILogger logger, string sql, object? param)`, log ở mức Information với category `Dapper`.
@@ -137,14 +139,20 @@ sql/00-baseline/ … sql/09-ef-advanced/
 
 - [ ] **Step 1:** Chạy scaffold:
   ```
-  dotnet ef dbcontext scaffold "<conn>" Microsoft.EntityFrameworkCore.SqlServer -p src/Tourkit.Api --context TourkitDbContext --context-dir Data --output-dir Data/Entities --namespace Tourkit.Api.Data.Entities --context-namespace Tourkit.Api.Data --no-onconfiguring -t tours -t tour_customers -t tour_sellers -t customers -t customer_type -t customer_source -t Orders -t Order_Chi -t providers -t users -t ActivityLogsNewVersion -t NotificationOfEachUser -t N_ReceiptVoucher -t N_PaymentVoucher
+  dotnet ef dbcontext scaffold "<conn>" Microsoft.EntityFrameworkCore.SqlServer -p src/Tourkit.Api --context TourkitDbContext --context-dir Data --output-dir Data/Entities --namespace Tourkit.Api.Data.Entities --context-namespace Tourkit.Api.Data --no-onconfiguring -t tours -t tour_samples -t tour_customers -t tour_sellers -t customers -t customer_type -t customer_source -t Orders -t Order_Chi -t providers -t users -t ActivityLogsNewVersion -t NotificationOfEachUser -t N_ReceiptVoucher -t N_PaymentVoucher
   ```
   Kỳ vọng: có các file entity và `TourkitDbContext` chứa `partial void OnModelCreatingPartial`.
 - [ ] **Step 2: Viết test smoke (sẽ fail vì chưa đăng ký DI).**
   File `DataSmokeTests.cs`:
-  - `DbContext_CountsMatchDatabase`: `Customers.CountAsync()` bằng **108540**, `ActivityLogsNewVersions.CountAsync()` bằng **326994**.
-  - `Dapper_CountsMatchDatabase`: `SELECT COUNT(*) FROM customers` bằng **108540**.
-  - `Customer26_HasOrphanBookings_ViaLeftJoin`: đếm `TourCustomers` của customer 26 mà `Tour == null` bằng **232**. Đây là bằng chứng navigation optional đi qua LEFT JOIN.
+  - `DbContext_CountsMatchDatabase`: `Customers.CountAsync()` bằng **36180**, `ActivityLogsNewVersions.CountAsync()` bằng **108998**, `TourSamples.CountAsync()` bằng **1959**.
+  - `Dapper_CountsMatchDatabase`: `SELECT COUNT(*) FROM customers` bằng **36180**.
+  - `Customer26_TourLookupByKind`: dùng LINQ nối có điều kiện loại (loại 2 → `TourSamples`, loại khác → `Tours`), mỗi nhánh là một left join. Với customer 26:
+    - tổng **1354** booking;
+    - **103** booking loại 2;
+    - **143** booking không khớp tour nào (mồ côi thật);
+    - **14** booking loại 2 có `tour_id` cũng tồn tại trong `tours`, và vẫn phải lấy tên từ `TourSamples`.
+
+    Test này là mẫu cho phép nối "polymorphic" mà các bài sau dùng lại.
 
   Lưu ý: số liệu tính tại thời điểm baseline. Nếu task ghi dữ liệu chạy trước thì phải tự dọn dẹp.
 - [ ] **Step 3:** Chạy `dotnet test --filter DataSmokeTests`. Kỳ vọng: FAIL (chưa đăng ký `TourkitDbContext`).
@@ -264,8 +272,8 @@ sql/00-baseline/ … sql/09-ef-advanced/
     - `(search:"Nguyễn", page:2)`
     - `(customerTypeId:<một id có thật, lấy từ DB trong test>, page:1)`
   - `SearchByPhonePrefix_AllRowsStartWithPrefix`: `search="0912"`, mọi `PhoneNumber` hoặc `CustomerCode` hoặc `FullName` đều thỏa luật search.
-  - `NoFilter_TotalCountIs108540`: `totalCount == 108540`.
-  - `PageBeyondEnd_Returns200EmptyItems`: `page=99999` trả 200, `items` rỗng, `totalCount == 108540`. *(Review Focus 3)*
+  - `NoFilter_TotalCountIs36180`: `totalCount == 36180`.
+  - `PageBeyondEnd_Returns200EmptyItems`: `page=99999` trả 200, `items` rỗng, `totalCount == 36180`. *(Review Focus 3)*
   - `PageSize101_Returns400ValidationProblem`: trả 400, content-type `application/problem+json`, có lỗi trên khóa `PageSize`.
   - `InvalidImpl_Returns400WithAllowedImpls`: `?impl=xyz` trả 400, `allowedImpls` gồm `ef`, `ef-entity`, `dapper`.
   - `Response_HasImplHeader`: `?impl=dapper` cho header `X-Impl: dapper`.
@@ -307,27 +315,37 @@ sql/00-baseline/ … sql/09-ef-advanced/
 **Files:**
 - Create: `Models/Responses/CustomerDetailDto.cs`, `CustomerBookingDto.cs`, `CustomerOrderDto.cs`
 - Modify: `ICustomerRepository`, `ICustomerService`, `CustomersController`
-- Create: `Repositories/EfCore/CustomerEfNaiveRepository.cs`, `CustomerEfSplitRepository.cs`
-- Modify: `CustomerEfRepository.cs` (key `ef`: list dùng projection, detail dùng Include), `CustomerEfEntityRepository.cs` (`GetDetailAsync` gọi lại bản `ef`), `CustomerDapperRepository.cs`
+- Create: `Repositories/EfCore/CustomerEfNaiveRepository.cs`, `CustomerEfIncludeRepository.cs`, `CustomerEfSplitRepository.cs`
+- Modify: `CustomerEfRepository.cs` (key `ef`: projection cho cả list và detail), `CustomerEfEntityRepository.cs` (`GetDetailAsync` gọi lại bản `ef`), `CustomerDapperRepository.cs`
 - Create: `sql/02-customer-detail/*`, `benchmarks/.../CustomerDetailBenchmarks.cs`
 - Test: `tests/Tourkit.Api.Tests/CustomerDetailTests.cs`
 
 **Interfaces:**
 - Produces:
-  - `record CustomerBookingDto(int Id, int? TourId, string? TourCode, string? TourTitle, DateTime? DepartureDate, DateTime? BookingDate, int? Quantity, decimal? PricePerSlot, byte? Status)`. Sắp xếp `ORDER BY id DESC`.
+  - `record CustomerBookingDto(int Id, int? TourId, byte? BookingType, string TourKind, string? TourCode, string? TourTitle, DateTime? DepartureDate, DateTime? BookingDate, int? Quantity, decimal? PricePerSlot, byte? Status)`
+    - `TourKind` là `"fit"` khi `BookingType == 2`, ngược lại là `"group"`.
+    - `TourCode`, `TourTitle`, `DepartureDate` lấy từ `tour_samples` nếu là FIT, từ `tours` nếu không. Không khớp tour nào thì cả ba là `null`.
+    - Sắp xếp `ORDER BY id DESC`.
   - `record CustomerOrderDto(int Id, int? TourId, decimal? TotalThuMoney, decimal? TotalChiMoney, int? Status, DateTime? CreatedAt)`. Sắp xếp `ORDER BY Id DESC`.
   - `record CustomerDetailDto(int Id, string? CustomerCode, string? FullName, string? PhoneNumber, string? Email, string? Address, DateTime? Birthday, string? CustomerTypeName, string? CustomerSourceName, IReadOnlyList<CustomerBookingDto> Bookings, IReadOnlyList<CustomerOrderDto> Orders)`
   - Thêm vào `ICustomerRepository`: `Task<CustomerDetailDto?> GetDetailAsync(int id, CancellationToken ct)`. Trả `null` khi không tồn tại.
   - Keys cho phương thức này. Cùng một interface nên cùng catalog; `GetListAsync` của các class mới gọi lại bản `ef`.
-    - `ef-naive`: lấy customer, rồi lặp từng booking, mỗi booking một query lấy tour. Đây là N+1 có chủ đích.
-    - `ef` (mặc định, trong `CustomerEfRepository`): `Include(TourCustomers).ThenInclude(Tour)` + `Include(Orders)`, single query.
+    - `ef-naive`: lấy customer, rồi lặp từng booking. Mỗi booking một query lấy tour, vào `TourSamples` hay `Tours` tùy `BookingType`. Đây là N+1 có chủ đích.
+    - `ef` (mặc định, trong `CustomerEfRepository`): ba query projection.
+      - Query 1: thông tin customer.
+      - Query 2: bookings, gồm **hai left join có điều kiện loại**: `Tours` khi `BookingType != 2`, `TourSamples` khi `BookingType == 2`. Viết bằng LINQ `join … into g from x in g.DefaultIfEmpty()` với khóa ghép `new { Id = tc.TourId, IsFit = tc.BookingType == 2 }`, hoặc tương đương. Mỗi cột tour lấy bằng `fit ?? group`.
+      - Query 3: orders.
+    - `ef-include`: `Include(TourCustomers).Include(Orders)` trong một query (thấy rõ cartesian explosion). Sau đó tra tour **theo lô**: một query `TourSamples.Where(ids.Contains)` và một query `Tours.Where(ids.Contains)`, rồi ghép trong bộ nhớ theo loại.
     - `ef-split`: giống `ef-include` nhưng thêm `.AsSplitQuery()`.
-    - `dapper`: `QueryMultiple` gồm 3 câu, booking `LEFT JOIN tours`.
-  - Cập nhật `allowedImpls` của Task 5: `ef`, `ef-entity`, `ef-naive`, `ef-split`, `dapper`. Sửa test `InvalidImpl_...` của Task 5 cho khớp.
+    - `dapper`: `QueryMultiple` gồm 3 câu. Câu booking dùng `LEFT JOIN tours t ON t.id = tc.tour_id AND tc.booking_type <> 2` và `LEFT JOIN tour_samples s ON s.id = tc.tour_id AND tc.booking_type = 2`.
+  - Cập nhật `allowedImpls` của Task 5 thành `ef`, `ef-entity`, `ef-naive`, `ef-include`, `ef-split`, `dapper`. Sửa test `InvalidImpl_...` của Task 5 cho khớp.
 
 - [ ] **Step 1: Viết test fail**, file `CustomerDetailTests.cs`:
   - `AllImpls_ReturnSameDetail`, `[Theory]` với id `26`, `5`, `4`.
-  - `Customer26_Has1354Bookings_Including232Orphans`: `Bookings.Count == 1354`, và số booking có `TourTitle == null && TourId != null` bằng **232**. Chạy với **mọi** key. *(Review Focus 2)*
+  - `Customer26_BookingsResolvedByKind`, chạy với **mọi** key. *(Review Focus 2)*
+    - `Bookings.Count == 1354`, số `TourKind == "fit"` bằng **103**.
+    - Số booking có `TourCode == null && TourTitle == null && DepartureDate == null` bằng **143** (mồ côi thật).
+    - Với **14** booking FIT có `tour_id` cũng tồn tại trong `tours` (test lấy danh sách id này bằng Dapper), `TourCode` phải bằng `tour_samples.tour_code` (dạng `TOURFIT__…`), **không** bằng `tours.tour_code`.
   - `MissingCustomer_Returns404ProblemDetails`: `GET /api/customers/999999999` trả 404, `application/problem+json`.
   - `NonNumericId_Returns404`: `GET /api/customers/abc` trả 404, vì route constraint `{id:int}`.
 - [ ] **Step 2:** Chạy `dotnet test --filter CustomerDetailTests`. Kỳ vọng: FAIL.
@@ -338,27 +356,31 @@ sql/00-baseline/ … sql/09-ef-advanced/
   - `notes.md`:
     - Đếm số query EF log ra ở `ef-naive` với customer 26 (khoảng 1.356).
     - Hiện tượng cartesian explosion của `ef-include` so với `ef-split`.
-    - Vì sao FK nullable dẫn tới LEFT JOIN.
-- [ ] **Step 6:** Đo và benchmark: `[Params("ef-naive","ef","ef-split","dapper")]` × `[Params(26, 4)] Id`. Ghi vào `notes.md`.
-- [ ] **Step 7:** Commit: `feat(lesson-2): customer detail, N+1 vs include vs split vs dapper`.
+    - **Polymorphic association:** vì sao EF không có navigation cho `tour_id`; bẫy "khớp nhầm id" khi quên điều kiện loại, minh họa bằng 14 booking của customer 26; cách thiết kế đúng nếu được làm lại (hai cột FK nullable, hoặc một bảng `tours` chung có cột loại).
+- [ ] **Step 6:** Đo và benchmark: `[Params("ef-naive","ef","ef-include","ef-split","dapper")]` × `[Params(26, 4)] Id`. Ghi vào `notes.md`.
+- [ ] **Step 7:** Commit: `feat(lesson-2): customer detail, N+1 vs include vs split vs dapper, polymorphic tour lookup`.
 
 ---
 
 ### Task 7: Bài 3 — Tìm tour (`GET /api/tours`)
 
 **Files:**
-- Create: `Models/Requests/TourSearchParameters.cs` (kèm `IValidatableObject`), `Models/Responses/TourListItemDto.cs`
+- Create: `Models/Requests/DepartureRangeParameters.cs` (kèm `IValidatableObject`), `Models/Requests/TourSearchParameters.cs`, `Models/Responses/TourListItemDto.cs`, `Models/Responses/TourSampleListItemDto.cs`
 - Create: `Repositories/Interfaces/ITourRepository.cs`, `Repositories/EfCore/TourEfRepository.cs`, `TourEfNonSargableRepository.cs`, `Repositories/Dapper/TourDapperRepository.cs`
-- Create: `Services/Interfaces/ITourService.cs`, `Services/TourService.cs`, `Controllers/ToursController.cs`
+- Create: `Repositories/Interfaces/ITourSampleRepository.cs`, `Repositories/EfCore/TourSampleEfRepository.cs`, `TourSampleEfNonSargableRepository.cs`, `Repositories/Dapper/TourSampleDapperRepository.cs`
+- Create: `Services/Interfaces/ITourService.cs`, `Services/TourService.cs` (phục vụ cả hai tài nguyên), `Controllers/ToursController.cs`, `Controllers/TourSamplesController.cs` (route `api/tour-samples`)
 - Create: `sql/03-tours-search/*`, `benchmarks/.../TourSearchBenchmarks.cs`
-- Test: `tests/Tourkit.Api.Tests/TourSearchTests.cs`
+- Test: `tests/Tourkit.Api.Tests/TourSearchTests.cs`, `tests/Tourkit.Api.Tests/TourSampleSearchTests.cs`
 
 **Interfaces:**
 - Produces:
-  - `TourSearchParameters : PagingParameters { DateTime? DepartureFrom; DateTime? DepartureTo; short? Status; byte? TourType; }`. `Validate` trả lỗi trên `DepartureFrom` khi `DepartureFrom > DepartureTo`.
+  - `DepartureRangeParameters : PagingParameters { DateTime? DepartureFrom; DateTime? DepartureTo; short? Status; }`. `Validate` trả lỗi trên `DepartureFrom` khi `DepartureFrom > DepartureTo`.
+  - `TourSearchParameters : DepartureRangeParameters { byte? TourType; }`
   - `record TourListItemDto(int Id, string? TourCode, string? Title, DateTime? DepartureDate, DateTime? EndDate, short? Status, byte? TourType, int? AmountAdults, int? AmountChildren)`
+  - `record TourSampleListItemDto(int Id, string? TourCode, string? Title, DateTime? DepartureDate, DateTime? EndDate, short? Status, short? NumberOfSlots, decimal? PricePerSlot)`. Hai trường cuối lấy từ `numer_of_slots` (tên cột gốc viết sai chính tả) và `price_per_slot`. Kiểu dữ liệu chính xác lấy theo scaffold.
   - `ITourRepository.SearchAsync(TourSearchParameters p, CancellationToken ct) : Task<PagedResponse<TourListItemDto>>`
-  - Keys:
+  - `ITourSampleRepository.SearchAsync(DepartureRangeParameters p, CancellationToken ct) : Task<PagedResponse<TourSampleListItemDto>>`
+  - Keys, giống nhau cho cả hai repository:
     - `ef` (mặc định), sargable: `departure_date >= @from AND departure_date < @to + 1 ngày`.
     - `ef-nonsargable`: `t.DepartureDate.Value.Date >= from.Date && ... <= to.Date`, EF dịch thành `CONVERT(date, ...)`.
     - `dapper`
@@ -366,21 +388,25 @@ sql/00-baseline/ … sql/09-ef-advanced/
   - `to` tính **bao gồm cả ngày đó**.
 
 - [ ] **Step 1: Viết test fail:**
-  - `AllImpls_ReturnSameData`, `[Theory]` với:
+  - `TourSearchTests.AllImpls_ReturnSameData`, `[Theory]` với:
     - `(2025-01-01, 2025-03-31, null, null)`
     - `(2026-06-01, 2026-06-30, status:101, null)`
     - `(null, null, null, tourType:3)`
-  - `DepartureToIsInclusive`: mọi tour có `departure_date` thuộc ngày `to` (kể cả `23:59`) đều có trong kết quả.
-  - `FromAfterTo_Returns400`: trả 400 `ValidationProblemDetails`, có lỗi trên khóa `DepartureFrom`. *(Review Focus 5)*
+  - `TourSampleSearchTests.AllImpls_ReturnSameData`, `[Theory]` với `(2025-01-01, 2025-12-31, null)`, `(2026-01-01, 2026-12-31, status:101)`.
+  - `TourSampleSearch_ReadsTourSamplesTable`: `GET /api/tour-samples` không lọc trả `totalCount == 1959`; `GET /api/tours` không lọc trả `totalCount == 3252`. Mục đích là khẳng định hai tài nguyên đọc đúng bảng.
+  - `DepartureToIsInclusive` (cho cả hai tài nguyên): mọi tour có `departure_date` thuộc ngày `to` (kể cả `23:59`) đều có trong kết quả.
+  - `FromAfterTo_Returns400` (cho cả hai tài nguyên): trả 400 `ValidationProblemDetails`, có lỗi trên khóa `DepartureFrom`. *(Review Focus 5)*
 - [ ] **Step 2:** Chạy, thấy FAIL.
 - [ ] **Step 3:** Cài đặt.
 - [ ] **Step 4:** Chạy, thấy PASS.
 - [ ] **Step 5:** Viết `sql/03-tours-search/`:
   - `index-up.sql`: `CREATE INDEX IX_tours_departure_date ON tours(departure_date DESC, id DESC) INCLUDE(tour_code, end_date, status, tour_type, amount_adults, amount_children)`.
     Cột `title` là `nvarchar(max)` nên **không** INCLUDE. `notes.md` ghi lại đánh đổi này: key lookup chỉ cho `pageSize` dòng.
-  - `notes.md`: sargable và non-sargable trong execution plan; demo parameter sniffing (khoảng ngày hẹp và rộng) và `OPTION(RECOMPILE)`; vì sao `toursearch` (đứng đầu bằng `tour_code`) không dùng được.
-- [ ] **Step 6:** Đo và benchmark: `[Params("ef","ef-nonsargable","dapper")]` × khoảng ngày 1 tháng và 12 tháng.
-- [ ] **Step 7:** Commit: `feat(lesson-3): tour search, sargability and covering index`.
+    Thêm `CREATE INDEX IX_tour_samples_departure_date ON tour_samples(departure_date DESC, id DESC) INCLUDE(tour_code, end_date, status, numer_of_slots, price_per_slot)`.
+  - `index-down.sql`: xóa cả hai index.
+  - `notes.md`: sargable và non-sargable trong execution plan; demo parameter sniffing (khoảng ngày hẹp và rộng) và `OPTION(RECOMPILE)`; vì sao `toursearch` và `IndexTourSample` (cả hai đều đứng đầu bằng `tour_code`) không dùng được.
+- [ ] **Step 6:** Đo và benchmark: `[Params("ef","ef-nonsargable","dapper")]` × khoảng ngày 1 tháng và 12 tháng, cho `tours`. `tour_samples` chỉ đo SQL trong `notes.md`.
+- [ ] **Step 7:** Commit: `feat(lesson-3): tour and FIT tour search, sargability and covering index`.
 
 ---
 
@@ -496,7 +522,7 @@ sql/00-baseline/ … sql/09-ef-advanced/
   Từ đó chọn **một** trong hai nhánh (spec 5.6e) và ghi lý do vào file:
   - **Nhánh A:** định nghĩa của SP tái hiện được bằng LINQ. `ef`, `ef-sql`, `dapper` cài theo đúng định nghĩa đó. Key `sp` nằm trong test so khớp.
   - **Nhánh B (dự phòng):** dùng định nghĩa `Revenue = SUM(Orders.Total_Thu_Money)`, `OrderCount = COUNT(*)`, tháng tính theo `Orders.INS_DTTM`.
-    - `seller`: `JOIN tour_sellers ts ON ts.tour_id = Orders.Tour_Id`. Một đơn có nhiều sale thì tính trọn cho mỗi sale. Ghi rõ điều này trong `notes.md`.
+    - `seller`: nhóm theo `Orders.INS_UID` (người tạo đơn), `LEFT JOIN users` để lấy `full_name`. **Không** dùng `tour_sellers`, vì bảng đó chỉ gắn với tour FIT (spec §3). Ghi rõ điều này trong `notes.md`.
     - Key `sp` bị **loại** khỏi `ImplAssert` và chỉ được benchmark.
     - `sp` map kết quả của SP sang `RevenueRowDto` theo cách tốt nhất có thể. Nếu SP không có tham số theo năm hoặc không trả dạng nhóm phù hợp, key `sp` chỉ hỗ trợ `groupBy=month`. Với `groupBy=seller`, gọi `sp` trả 400 ProblemDetails `"impl 'sp' does not support groupBy=seller"`.
 - [ ] **Step 2: Viết test fail:**
@@ -515,6 +541,8 @@ sql/00-baseline/ … sql/09-ef-advanced/
 ---
 
 ### Task 11: Bài 7 — Tour user đang theo dõi (`GET /api/users/{userId}/followed-tours`)
+
+> Phạm vi: chỉ bảng `tours`. `tour_samples` cũng có cột `IdsNguoiTheoDoi` nhưng nằm ngoài bài này. Ghi chú điều này trong `notes.md`.
 
 **Files:**
 - Create: `Repositories/Interfaces/IFollowedTourRepository.cs`, `Repositories/EfCore/FollowedTourEfLikeRepository.cs`, `FollowedTourEfSplitRepository.cs`, `Repositories/Dapper/FollowedTourDapperLikeRepository.cs`, `FollowedTourDapperSplitRepository.cs`
@@ -563,23 +591,29 @@ sql/00-baseline/ … sql/09-ef-advanced/
 **Interfaces:**
 - Produces:
   - `CreateBookingRequest`:
+    - `[Required, RegularExpression("^(group|fit)$")] string TourKind`
     - `[Range(1,int.MaxValue)] int TourId`
     - `[Range(1,int.MaxValue)] int CustomerId`
     - `[Range(1,1000)] int Quantity`
     - `[Range(0, 999999999999)] decimal PricePerSlot`
     - `string? Note`
     - `[Range(1,int.MaxValue)] int CreatedByUserId`
-  - `record BookingDto(int Id, int TourId, int CustomerId, int Quantity, decimal PricePerSlot, int OrderId, decimal TotalThuMoney, DateTime CreatedAt)`
+  - `record BookingDto(int Id, string TourKind, byte BookingType, int TourId, int CustomerId, int Quantity, decimal PricePerSlot, int OrderId, decimal TotalThuMoney, DateTime CreatedAt)`
   - `IBookingRepository`:
-    - `Task<BookingDto> CreateAsync(CreateBookingRequest r, ct)`
+    - `Task<BookingDto> CreateAsync(CreateBookingRequest r, byte bookingType, ct)`
     - `Task<BookingDto?> GetAsync(int id, ct)`
-  - `Task<bool> TourExistsAsync(int id, ct)`, `Task<bool> CustomerExistsAsync(int id, ct)`
+    - `Task<byte?> GetTourTypeAsync(string tourKind, int tourId, ct)`: với `fit`, đọc `tour_samples.tour_type`; với `group`, đọc `tours.tour_type`. Trả `null` khi không tồn tại.
+    - `Task<bool> CustomerExistsAsync(int id, ct)`
   - Keys: `ef` (mặc định), `dapper`.
+  - Service:
+    - Gọi `GetTourTypeAsync`, trả `null` thì 404.
+    - Nếu `tourKind = "group"` mà `tour_type == 2` thì trả 400. Tình huống này dữ liệu hiện tại chưa có, nhưng vẫn chặn để giữ luật loại.
+    - Truyền `bookingType = tour_type` xuống repository.
   - Ghi trong **một transaction**: chèn một dòng `tour_customers` và một dòng `Orders`.
-    - `tour_customers`: `is_main_contact = 1`, `booking_date = INS_DTTM = GETDATE()`, `INS_UID = CreatedByUserId`, `status = 1`.
-    - `Orders`: `Tour_Id`, `Customer_Id`, `Total_Thu_Money = Quantity * PricePerSlot`, `Booking_type = 1`, `status = 1`, `INS_UID`, `INS_DTTM`.
-    - Các giá trị `status`/`Booking_type` này là quyết định của Claude. Nếu Step 1 cho thấy trigger hay dữ liệu hiện có dùng quy ước khác, sửa theo quy ước thật rồi ghi lại.
-  - `BookingDto.Id` là `tour_customers.id`. `GET /api/bookings/{id}` đọc `tour_customers`, ghép với `Orders` cùng `(Tour_Id, Customer_Id)` có `Id` lớn nhất.
+    - `tour_customers`: `booking_type = bookingType`, `is_main_contact = 1`, `booking_date = INS_DTTM = GETDATE()`, `INS_UID = CreatedByUserId`, `status = 1`.
+    - `Orders`: `Tour_Id`, `Customer_Id`, `Booking_type = bookingType`, `Total_Thu_Money = Quantity * PricePerSlot`, `status = 1`, `INS_UID`, `INS_DTTM`.
+    - Giá trị `status` là quyết định của Claude. Nếu Step 1 cho thấy trigger hay dữ liệu hiện có dùng quy ước khác, sửa theo quy ước thật rồi ghi lại.
+  - `BookingDto.Id` là `tour_customers.id`. `GET /api/bookings/{id}` đọc `tour_customers`, ghép với `Orders` cùng `(Tour_Id, Customer_Id, Booking_type)` có `Id` lớn nhất.
   - Service: tour hoặc customer không tồn tại trả **404** ProblemDetails, kèm `detail` nêu cái nào thiếu.
   - Controller: `CreatedAtAction(nameof(GetById), new { id }, dto)`.
 
@@ -588,13 +622,16 @@ sql/00-baseline/ … sql/09-ef-advanced/
   - Ghi vào `notes.md`: mỗi trigger làm gì, cột nào nó đọc (phải có giá trị), bảng nào nó ghi.
   - Điều chỉnh danh sách cột bắt buộc ở trên nếu cần.
 - [ ] **Step 2: Viết test fail.** Mọi test POST dọn dẹp trong `finally`: `DELETE FROM Orders WHERE Id = @orderId; DELETE FROM tour_customers WHERE id = @id`.
-  - `Create_EachImpl_Returns201WithLocation`, `[Theory]` theo key:
+  - `Create_EachImpl_Returns201WithLocation`, `[Theory]` theo key × `tourKind` (`group` với một id có trong `tours`, `fit` với một id có trong `tour_samples`; test lấy id bằng Dapper):
+    - `BookingType` trả về bằng `tour_type` của tour đó. Riêng `fit` luôn là 2.
     - Status 201.
     - `Location` kết thúc bằng `/api/bookings/{id}`.
     - Body có `TotalThuMoney == Quantity * PricePerSlot`.
     - `GET Location` trả 200 cùng dữ liệu.
   - `Create_EachImpl_WritesBothRowsAtomically`: sau khi tạo, tồn tại đúng một `tour_customers` và một `Orders` mới, cùng tour/customer.
   - `Create_MissingTour_Returns404`, `Create_MissingCustomer_Returns404`: không có dòng nào được ghi (so số dòng trước và sau).
+  - `Create_FitWithIdOnlyInTours_Returns404`: `tourKind = "fit"` cùng một id có trong `tours` nhưng **không** có trong `tour_samples` (ví dụ id lớn hơn 6961). Kết quả 404, chứng minh service tìm tour đúng bảng.
+  - `Create_InvalidTourKind_Returns400`: `tourKind = "abc"`.
   - `Create_InvalidQuantity_Returns400`: `quantity: 0`.
   - `Get_Missing_Returns404`.
 - [ ] **Step 3:** Chạy, thấy FAIL.
